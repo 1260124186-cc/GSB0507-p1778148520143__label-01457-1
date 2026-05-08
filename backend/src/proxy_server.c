@@ -102,7 +102,7 @@ static void *bridge_thread_func(void *arg)
         pthread_mutex_unlock(bridge->session_mutex);
 
         if (n > 0) {
-            write(our_fd, buf, n);
+            write_all(our_fd, buf, n);
         } else if (is_eof) {
             /* 只在 EOF 时退出，n < 0 可能是暂时性错误 */
             break;
@@ -117,7 +117,7 @@ static void *bridge_thread_func(void *arg)
         pthread_mutex_unlock(bridge->session_mutex);
 
         if (n > 0) {
-            write(our_fd, buf, n);
+            write_all(our_fd, buf, n);
         } else if (n <= 0 && is_eof) {
             break;
         } else {
@@ -219,7 +219,7 @@ static void *tunnel_thread_func(void *arg)
         pthread_mutex_unlock(args->session_mutex);
 
         if (n > 0) {
-            send(client_fd, buf, n, 0);
+            send_all(client_fd, buf, n);
         } else if (n < 0 || is_eof) {
             break;
         }
@@ -264,7 +264,7 @@ static void *http_thread_func(void *arg)
         pthread_mutex_unlock(args->session_mutex);
         LOG_ERROR("Failed to create SSH channel for HTTP request");
         const char *err_resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
-        send(client_fd, err_resp, strlen(err_resp), 0);
+        send_all(client_fd, err_resp, strlen(err_resp));
         close(client_fd);
         free(args);
         return NULL;
@@ -278,7 +278,7 @@ static void *http_thread_func(void *arg)
         pthread_mutex_unlock(args->session_mutex);
         LOG_ERROR("SSH channel open forward failed to %s:%d", args->remote_host, args->remote_port);
         const char *err_resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
-        send(client_fd, err_resp, strlen(err_resp), 0);
+        send_all(client_fd, err_resp, strlen(err_resp));
         close(client_fd);
         free(args);
         return NULL;
@@ -298,7 +298,7 @@ static void *http_thread_func(void *arg)
         ssh_channel_free(channel);
         pthread_mutex_unlock(args->session_mutex);
         const char *err_resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
-        send(client_fd, err_resp, strlen(err_resp), 0);
+        send_all(client_fd, err_resp, strlen(err_resp));
         close(client_fd);
         free(args);
         return NULL;
@@ -313,7 +313,7 @@ static void *http_thread_func(void *arg)
         ssh_channel_free(channel);
         pthread_mutex_unlock(args->session_mutex);
         const char *err_resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
-        send(client_fd, err_resp, strlen(err_resp), 0);
+        send_all(client_fd, err_resp, strlen(err_resp));
         close(client_fd);
         free(args);
         return NULL;
@@ -334,7 +334,7 @@ static void *http_thread_func(void *arg)
         ssh_channel_free(channel);
         pthread_mutex_unlock(args->session_mutex);
         const char *err_resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
-        send(client_fd, err_resp, strlen(err_resp), 0);
+        send_all(client_fd, err_resp, strlen(err_resp));
         close(client_fd);
         free(args);
         return NULL;
@@ -378,12 +378,12 @@ static void *http_thread_func(void *arg)
             "X-Proxy: SSH-Tunnel-libcurl\r\n"
             "Connection: close\r\n\r\n",
             http_code ? http_code : 200, resp_data.size);
-        send(client_fd, header, header_len, 0);
-        send(client_fd, resp_data.data, resp_data.size, 0);
+        send_all(client_fd, header, header_len);
+        send_all(client_fd, resp_data.data, resp_data.size);
     } else {
         LOG_WARN("HTTP request failed: %s, curl error: %s", path_buf, curl_easy_strerror(res));
         const char *err_resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
-        send(client_fd, err_resp, strlen(err_resp), 0);
+        send_all(client_fd, err_resp, strlen(err_resp));
     }
 
     if (resp_data.data) free(resp_data.data);

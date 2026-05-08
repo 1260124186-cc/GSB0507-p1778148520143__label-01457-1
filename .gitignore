@@ -1,0 +1,28 @@
+# 所有子项目通用
+.DS_Store
+*.log
+.env
+.env.*
+!.env.example
+
+# backend (C / CMake)
+backend/build/
+backend/*.o
+backend/src/*.o
+backend/ssh_http_proxy
+backend/.deps
+backend/.obj
+
+# IDE / 编辑器
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Docker
+.docker/
+
+# 系统
+Thumbs.db
+*.bak

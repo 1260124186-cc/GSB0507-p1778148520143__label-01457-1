@@ -1,0 +1,14 @@
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+      - "9080:9080"
+    environment:
+      - SSH_HOST=127.0.0.1
+      - SSH_USER=root
+      - SSH_KEY_PATH=/etc/ssh/proxy_key
+      - REMOTE_HTTP_HOST=127.0.0.1
+      - REMOTE_HTTP_PORT=80

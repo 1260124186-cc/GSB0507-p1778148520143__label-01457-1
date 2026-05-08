@@ -73,12 +73,63 @@ static void on_session_readable(evutil_socket_t fd, short what, void *arg)
     pthread_mutex_unlock(&px->session_mutex);
 }
 
+static ssize_t write_all(int fd, const void *buf, size_t count)
+{
+    size_t total = 0;
+    while (total < count) {
+        ssize_t n = write(fd, (const char *)buf + total, count - total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return (ssize_t)total;
+        total += (size_t)n;
+    }
+    return (ssize_t)total;
+}
+
+static ssize_t send_all(int fd, const void *buf, size_t count, int flags)
+{
+    size_t total = 0;
+    while (total < count) {
+        ssize_t n = send(fd, (const char *)buf + total, count - total, flags);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return (ssize_t)total;
+        total += (size_t)n;
+    }
+    return (ssize_t)total;
+}
+
+static int ssh_channel_write_all(ssh_channel channel, const void *buf, uint32_t count, pthread_mutex_t *mutex)
+{
+    uint32_t total = 0;
+    while (total < count) {
+        pthread_mutex_lock(mutex);
+        int n = ssh_channel_write(channel, (const char *)buf + total, count - total);
+        pthread_mutex_unlock(mutex);
+        if (n < 0) {
+            if (n == SSH_AGAIN) {
+                usleep(1000);
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) return 0;
+        total += (uint32_t)n;
+    }
+    return (int)total;
+}
+
 /* 桥接线程：将 socketpair 的一端与 SSH channel 双向转发 */
 static void *bridge_thread_func(void *arg)
 {
     curl_ssh_bridge_t *bridge = (curl_ssh_bridge_t *)arg;
     int our_fd = bridge->sv[1];
     char buf[16384];
+    int empty_count = 0;
 
     while (bridge->running) {
         struct pollfd pfd;
@@ -86,13 +137,16 @@ static void *bridge_thread_func(void *arg)
         pfd.events = POLLIN;
         int ret = poll(&pfd, 1, 50);
 
+        int channel_has_data = 0;
+        int channel_eof = 0;
+
         /* 从 socketpair 读取（libcurl 发送的数据）并写入 SSH channel */
         if (ret > 0 && (pfd.revents & POLLIN)) {
             ssize_t n = read(our_fd, buf, sizeof(buf));
             if (n <= 0) break;
-            pthread_mutex_lock(bridge->session_mutex);
-            ssh_channel_write(bridge->channel, buf, (uint32_t)n);
-            pthread_mutex_unlock(bridge->session_mutex);
+            if (ssh_channel_write_all(bridge->channel, buf, (uint32_t)n, bridge->session_mutex) < 0) {
+                break;
+            }
         }
 
         /* 从 SSH channel 读取并写入 socketpair（供 libcurl 接收） */
@@ -102,27 +156,46 @@ static void *bridge_thread_func(void *arg)
         pthread_mutex_unlock(bridge->session_mutex);
 
         if (n > 0) {
-            write(our_fd, buf, n);
+            channel_has_data = 1;
+            empty_count = 0;
+            if (write_all(our_fd, buf, (size_t)n) < 0) {
+                break;
+            }
         } else if (is_eof) {
-            /* 只在 EOF 时退出，n < 0 可能是暂时性错误 */
+            channel_eof = 1;
             break;
+        } else {
+            if (!channel_has_data) {
+                empty_count++;
+                if (empty_count > 200) {
+                    pthread_mutex_lock(bridge->session_mutex);
+                    int eof_check = ssh_channel_is_eof(bridge->channel);
+                    pthread_mutex_unlock(bridge->session_mutex);
+                    if (eof_check) break;
+                    empty_count = 100;
+                }
+            }
         }
     }
 
-    /* 退出前确保读取 SSH channel 中剩余的数据 */
-    for (int i = 0; i < 100; i++) {
+    /* 退出前确保读取 SSH channel 中剩余的数据 - 更健壮的清理逻辑 */
+    int consecutive_empty = 0;
+    for (int i = 0; i < 500 && consecutive_empty < 100; i++) {
         pthread_mutex_lock(bridge->session_mutex);
         int n = ssh_channel_read_nonblocking(bridge->channel, buf, sizeof(buf), 0);
         int is_eof = ssh_channel_is_eof(bridge->channel);
         pthread_mutex_unlock(bridge->session_mutex);
 
         if (n > 0) {
-            write(our_fd, buf, n);
-        } else if (n <= 0 && is_eof) {
+            consecutive_empty = 0;
+            if (write_all(our_fd, buf, (size_t)n) < 0) {
+                break;
+            }
+        } else if (is_eof) {
             break;
         } else {
-            /* 短暂等待更多数据 */
-            usleep(1000);
+            consecutive_empty++;
+            usleep(2000);
         }
     }
 
@@ -207,9 +280,9 @@ static void *tunnel_thread_func(void *arg)
         if (ret > 0 && (pfd.revents & POLLIN)) {
             ssize_t n = recv(client_fd, buf, sizeof(buf), 0);
             if (n <= 0) break;
-            pthread_mutex_lock(args->session_mutex);
-            ssh_channel_write(channel, buf, (uint32_t)n);
-            pthread_mutex_unlock(args->session_mutex);
+            if (ssh_channel_write_all(channel, buf, (uint32_t)n, args->session_mutex) < 0) {
+                break;
+            }
         }
 
         /* 从 channel 读取并写入 client */
@@ -219,9 +292,32 @@ static void *tunnel_thread_func(void *arg)
         pthread_mutex_unlock(args->session_mutex);
 
         if (n > 0) {
-            send(client_fd, buf, n, 0);
-        } else if (n < 0 || is_eof) {
+            if (send_all(client_fd, buf, (size_t)n, 0) < 0) {
+                break;
+            }
+        } else if (is_eof) {
             break;
+        }
+    }
+
+    /* 退出前确保读取 SSH channel 中剩余的数据 */
+    int consecutive_empty = 0;
+    for (int i = 0; i < 500 && consecutive_empty < 100; i++) {
+        pthread_mutex_lock(args->session_mutex);
+        int n = ssh_channel_read_nonblocking(channel, buf, sizeof(buf), 0);
+        int is_eof = ssh_channel_is_eof(channel);
+        pthread_mutex_unlock(args->session_mutex);
+
+        if (n > 0) {
+            consecutive_empty = 0;
+            if (send_all(client_fd, buf, (size_t)n, 0) < 0) {
+                break;
+            }
+        } else if (is_eof) {
+            break;
+        } else {
+            consecutive_empty++;
+            usleep(2000);
         }
     }
 
@@ -264,7 +360,7 @@ static void *http_thread_func(void *arg)
         pthread_mutex_unlock(args->session_mutex);
         LOG_ERROR("Failed to create SSH channel for HTTP request");
         const char *err_resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
-        send(client_fd, err_resp, strlen(err_resp), 0);
+        send_all(client_fd, err_resp, strlen(err_resp), 0);
         close(client_fd);
         free(args);
         return NULL;
@@ -278,7 +374,7 @@ static void *http_thread_func(void *arg)
         pthread_mutex_unlock(args->session_mutex);
         LOG_ERROR("SSH channel open forward failed to %s:%d", args->remote_host, args->remote_port);
         const char *err_resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
-        send(client_fd, err_resp, strlen(err_resp), 0);
+        send_all(client_fd, err_resp, strlen(err_resp), 0);
         close(client_fd);
         free(args);
         return NULL;
@@ -298,7 +394,7 @@ static void *http_thread_func(void *arg)
         ssh_channel_free(channel);
         pthread_mutex_unlock(args->session_mutex);
         const char *err_resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
-        send(client_fd, err_resp, strlen(err_resp), 0);
+        send_all(client_fd, err_resp, strlen(err_resp), 0);
         close(client_fd);
         free(args);
         return NULL;
@@ -313,7 +409,7 @@ static void *http_thread_func(void *arg)
         ssh_channel_free(channel);
         pthread_mutex_unlock(args->session_mutex);
         const char *err_resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
-        send(client_fd, err_resp, strlen(err_resp), 0);
+        send_all(client_fd, err_resp, strlen(err_resp), 0);
         close(client_fd);
         free(args);
         return NULL;
@@ -334,7 +430,7 @@ static void *http_thread_func(void *arg)
         ssh_channel_free(channel);
         pthread_mutex_unlock(args->session_mutex);
         const char *err_resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
-        send(client_fd, err_resp, strlen(err_resp), 0);
+        send_all(client_fd, err_resp, strlen(err_resp), 0);
         close(client_fd);
         free(args);
         return NULL;
@@ -378,12 +474,12 @@ static void *http_thread_func(void *arg)
             "X-Proxy: SSH-Tunnel-libcurl\r\n"
             "Connection: close\r\n\r\n",
             http_code ? http_code : 200, resp_data.size);
-        send(client_fd, header, header_len, 0);
-        send(client_fd, resp_data.data, resp_data.size, 0);
+        send_all(client_fd, header, (size_t)header_len, 0);
+        send_all(client_fd, resp_data.data, resp_data.size, 0);
     } else {
         LOG_WARN("HTTP request failed: %s, curl error: %s", path_buf, curl_easy_strerror(res));
         const char *err_resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
-        send(client_fd, err_resp, strlen(err_resp), 0);
+        send_all(client_fd, err_resp, strlen(err_resp), 0);
     }
 
     if (resp_data.data) free(resp_data.data);
